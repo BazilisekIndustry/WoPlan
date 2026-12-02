@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 from io import BytesIO
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -75,6 +76,65 @@ def _fmt(value: str | None) -> str:
     return date.fromisoformat(value).strftime("%d.%m.%Y") if value else "-"
 
 
+class _DescriptionFlowables(HTMLParser):
+    """Convert Quill's limited rich-text HTML into safe ReportLab paragraphs."""
+    inline_tags = {"b", "strong", "i", "em", "u", "s", "strike", "sub", "sup"}
+
+    def __init__(self, paragraph_factory, paragraph_style):
+        super().__init__(); self.paragraph = paragraph_factory; self.style = paragraph_style; self.blocks = []; self.content = []; self.bullet = None; self.skip_ui = False; self.ordered_count = 0
+
+    def _finish(self):
+        markup = "".join(self.content).strip()
+        if markup:
+            self.blocks.append(self.paragraph(markup, self.style, bulletText=self.bullet))
+        self.content = []; self.bullet = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in {"p", "div"}:
+            self._finish()
+        elif tag in {"ol", "ul"}:
+            self._finish(); self.ordered_count = 0
+        elif tag == "li":
+            self._finish()
+            list_style = attrs.get("data-list")
+            if list_style == "bullet": self.bullet = "•"
+            elif list_style == "ordered":
+                self.ordered_count += 1; self.bullet = f"{self.ordered_count}."
+            else: self.bullet = None
+        elif tag == "span":
+            classes = attrs.get("class", "").split()
+            if "ql-ui" in classes:
+                self.skip_ui = True
+            else:
+                size = next((value for value in ("small", "large", "huge") if f"ql-size-{value}" in classes), None)
+                self.content.append(f"<font size='{ {'small': 7, 'large': 12, 'huge': 16}.get(size, 8) }'>" if size else "")
+        elif tag in self.inline_tags:
+            self.content.append(f"<{tag}>")
+        elif tag == "br":
+            self.content.append("<br/>")
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            if self.skip_ui:
+                self.skip_ui = False
+            else:
+                self.content.append("</font>")
+        elif tag in self.inline_tags:
+            self.content.append(f"</{tag}>")
+        elif tag in {"li", "p", "div"}:
+            self._finish()
+
+    def handle_data(self, data):
+        if not self.skip_ui:
+            self.content.append(escape(data))
+
+    def flowables(self, html):
+        self.feed(html or "")
+        self._finish()
+        return self.blocks
+
+
 def build_plist_pdf(project: dict, tasks: list[dict], created_on: date | None = None, task_sample_codes: dict[str, list[str]] | None = None,
                     task_attachments: dict[str, list[dict]] | None = None,
                     attachment_images: dict[str, bytes] | None = None,
@@ -143,13 +203,9 @@ def build_plist_pdf(project: dict, tasks: list[dict], created_on: date | None = 
         rows = [[Paragraph(header, small_bold) for header in ("#", "Úkol a popis", "Vzorky", "Pracoviště", "Požadovaný termín", "ZT")]]
         for index, task in enumerate(items, start=1):
             description_data = parse_task_description(task.get("description"))
-            description_lines = description_data["text"].splitlines() or ["Bez popisu"]
-            description_style = ParagraphStyle(f"TaskDescription{index}", parent=small, fontName=regular, fontSize=description_data["size"], leading=description_data["size"] + 2)
-            description_flowables = []
-            for line_number, line in enumerate(description_lines, start=1):
-                line_markup = escape(line) or "&nbsp;"
-                bullet = "•" if description_data["style"] == "bullet" else f"{line_number}." if description_data["style"] == "numbered" else None
-                description_flowables.append(Paragraph(line_markup, description_style, bulletText=bullet))
+            description_flowables = _DescriptionFlowables(Paragraph, small).flowables(description_data["html"])
+            if not description_flowables:
+                description_flowables = [Paragraph("Bez popisu", small)]
             codes = ", ".join(task_sample_codes.get(str(task["id"]), [])) or "—"
             task_files = task_attachments.get(str(task["id"]), [])
             appendix_label = f"Příloha č. {sum(bool(task_attachments.get(str(previous['id']), [])) for previous in items[:index])}" if task_files else "—"

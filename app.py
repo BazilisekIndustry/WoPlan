@@ -4,6 +4,7 @@ import csv
 from io import StringIO
 import logging
 import streamlit as st
+from streamlit_quill import st_quill
 from models.domain import Dependency, Task, Workplace
 from repositories.planner import create_dependency, create_project, create_sample, create_task, create_workplace, delete_task_attachment, download_task_attachment, import_project_samples, list_all_workplaces, list_dependencies, list_project_samples, list_projects, list_task_attachments, list_task_sample_ids, list_tasks, list_workplaces, resolve_task_sample_codes, set_task_samples, set_workplace_active, split_sample, update_sample, update_task_status, upload_task_attachment
 from repositories.supabase_repo import client, update_schedule_atomically
@@ -15,7 +16,7 @@ from services.projects import current_project_end, project_deadline_delay
 from services.plist_pdf import build_plist_pdf
 from services.samples import parse_sample_csv, validate_children
 from services.views import group_by_project, group_by_workplace, interval_bounds, visible_tasks
-from services.task_descriptions import SIZE_OPTIONS, STYLE_OPTIONS, parse_task_description, serialize_task_description
+from services.task_descriptions import parse_task_description, serialize_task_description
 
 st.set_page_config(page_title="Project Planner", layout="wide")
 logger = logging.getLogger(__name__)
@@ -95,6 +96,8 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
     st.caption(f"ZT (odvozeno): {len(active_samples) if selected_scope == 'ALL' else len(selected_labels)}")
     attachments = list_task_attachments(db, str(row["id"]))
     attachment_labels = {f"{item['file_name']} · {item['created_at'][:10]} · {str(item['id'])[:8]}": item for item in attachments}
+    st.markdown("**Popis úkolu**")
+    description = st_quill(value=description_format["html"], html=True, key=f"task-description-{key_prefix}-{row['id']}", toolbar=[["bold", "italic", "underline", "strike"], [{"list": "ordered"}, {"list": "bullet"}], [{"size": ["small", False, "large", "huge"]}], [{"align": []}, "clean"]])
     with st.form(f"task-editor-{key_prefix}-{row['id']}"):
         left, right = st.columns(2)
         name = left.text_input("Název úkolu *", row["name"])
@@ -106,9 +109,6 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
         planned_start = right.date_input("Plánovaný začátek *", date.fromisoformat(row["planned_start"]), format="DD.MM.YYYY")
         requested_enabled = right.checkbox("Zadat požadovaný termín dokončení", value=bool(row.get("requested_end")))
         requested_end = right.date_input("Požadovaný termín dokončení", date.fromisoformat(row["requested_end"]) if row.get("requested_end") else date.fromisoformat(row["planned_end"]), disabled=not requested_enabled, format="DD.MM.YYYY")
-        description = st.text_area("Popis úkolu", description_format["text"], height=150)
-        description_style_label = st.selectbox("Styl popisu", list(STYLE_OPTIONS), index=list(STYLE_OPTIONS.values()).index(description_format["style"]))
-        description_size_label = st.selectbox("Velikost písma popisu", list(SIZE_OPTIONS), index=list(SIZE_OPTIONS.values()).index(description_format["size"]))
         new_images = st.file_uploader("Obrázky k úkolu (JPG/PNG, max. 10 MB na obrázek)", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key=f"task-images-{key_prefix}-{row['id']}")
         remove_images = st.multiselect("Odebrat obrázky", list(attachment_labels), key=f"remove-task-images-{key_prefix}-{row['id']}")
         submitted = st.form_submit_button("Uložit úkol a aktualizovat plán", type="primary")
@@ -138,7 +138,7 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
         for item in changed or [root]:
             values = {"id": str(item.id), "planned_start": item.planned_start.isoformat(), "planned_end": item.planned_end.isoformat()}
             if item.id == row["id"]:
-                values.update({"duration_workdays": item.duration_workdays, "workplace_id": str(item.workplace_id), "project_id": str(project_options[project_label]), "name": name.strip(), "description": serialize_task_description(description, STYLE_OPTIONS[description_style_label], SIZE_OPTIONS[description_size_label]), "requested_end": requested_end.isoformat() if requested_enabled else ""})
+                values.update({"duration_workdays": item.duration_workdays, "workplace_id": str(item.workplace_id), "project_id": str(project_options[project_label]), "name": name.strip(), "description": serialize_task_description(description), "requested_end": requested_end.isoformat() if requested_enabled else ""})
             payload.append(values)
         expected = {str(item["id"]): item["updated_at"] for item in task_rows if str(item["id"]) in {entry["id"] for entry in payload}}
         update_schedule_atomically(db, payload, expected)
@@ -181,11 +181,7 @@ def reset_new_task_form() -> None:
     """Clear new-task inputs on the rerun after a successful save."""
     if not st.session_state.pop("new-task-reset-after-save", False):
         return
-    for key in ("new-task-name", "new-task-description", "new-task-style", "new-task-size", "new-task-workplace",
-                "new-task-duration", "new-task-images", "new-task-start", "new-task-requested-end",
-                "new-task-parent", "new-task-offset", "new-task-selected-samples"):
-        st.session_state.pop(key, None)
-    st.session_state["new-task-scope"] = "Všechny aktivní vzorky projektu"
+    st.session_state["new-task-generation"] = int(st.session_state.get("new-task-generation", 0)) + 1
 
 
 def render_samples_module() -> None:
@@ -481,6 +477,8 @@ elif page == "Vzorky":
     render_samples_module()
 
 elif page == "Projekty":
+    reset_new_task_form()
+    new_task_generation = int(st.session_state.get("new-task-generation", 0))
     st.header("Projekty")
     if role == "admin":
         with st.expander("+ Nový projekt"):
@@ -491,25 +489,25 @@ elif page == "Projekty":
                     except Exception as error: fail(error)
         with st.expander("+ Nová úloha"):
             pmap={f"{p['project_number']} – {p['name']}":p["id"] for p in projects}; wmap={w.name:w.id for w in workplaces.values()}
-            reset_new_task_form()
             # Kept outside the form so changing project/scope reruns immediately
             # and enables/disables the concrete-sample picker correctly.
             project = st.selectbox("Projekt", pmap, key="new-task-project")
             new_project_samples = list_project_samples(db, str(pmap[project]), status="active")
             new_sample_choices = {f"{sample['code']} — {sample.get('description') or sample.get('type') or ''}": sample["id"] for sample in new_project_samples}
-            new_scope_label = st.radio("Vzorky", ["Všechny aktivní vzorky projektu", "Vybrat vzorky"], horizontal=True, key="new-task-scope")
-            new_selected_labels = st.multiselect("Vybrané vzorky", list(new_sample_choices), disabled=new_scope_label.startswith("Všechny"), key="new-task-selected-samples")
+            new_scope_label = st.radio("Vzorky", ["Všechny aktivní vzorky projektu", "Vybrat vzorky"], horizontal=True, key=f"new-task-scope-{new_task_generation}")
+            new_selected_labels = st.multiselect("Vybrané vzorky", list(new_sample_choices), disabled=new_scope_label.startswith("Všechny"), key=f"new-task-selected-samples-{new_task_generation}")
             st.caption(f"ZT (odvozeno): {len(new_project_samples) if new_scope_label.startswith('Všechny') else len(new_selected_labels)}")
+            st.markdown("**Popis úkolu**")
+            description = st_quill(value="", html=True, key=f"new-task-description-{new_task_generation}", toolbar=[["bold", "italic", "underline", "strike"], [{"list": "ordered"}, {"list": "bullet"}], [{"size": ["small", False, "large", "huge"]}], [{"align": []}, "clean"]])
             with st.form("new-task"):
-                name=st.text_input("Název úlohy", key="new-task-name"); description=st.text_area("Popis úkolu", height=150, key="new-task-description")
-                description_style_label=st.selectbox("Styl popisu",list(STYLE_OPTIONS),key="new-task-style"); description_size_label=st.selectbox("Velikost písma popisu",list(SIZE_OPTIONS),index=1,key="new-task-size")
-                work=st.selectbox("Pracoviště",wmap,key="new-task-workplace"); duration=st.number_input("Délka (pracovní dny)",1,value=1,key="new-task-duration")
-                task_images=st.file_uploader("Obrázky k úkolu (JPG/PNG, max. 10 MB na obrázek)", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key="new-task-images")
-                start=st.date_input("Začátek",today, format="DD.MM.YYYY",key="new-task-start"); requested_end=st.date_input("Požadovaný termín dokončení", value=None,key="new-task-requested-end")
+                name=st.text_input("Název úlohy", key=f"new-task-name-{new_task_generation}")
+                work=st.selectbox("Pracoviště",wmap,key=f"new-task-workplace-{new_task_generation}"); duration=st.number_input("Délka (pracovní dny)",1,value=1,key=f"new-task-duration-{new_task_generation}")
+                task_images=st.file_uploader("Obrázky k úkolu (JPG/PNG, max. 10 MB na obrázek)", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key=f"new-task-images-{new_task_generation}")
+                start=st.date_input("Začátek",today, format="DD.MM.YYYY",key=f"new-task-start-{new_task_generation}"); requested_end=st.date_input("Požadovaný termín dokončení", value=None,key=f"new-task-requested-end-{new_task_generation}")
                 predecessor_options = {"Bez závislosti": None, **{f"{t['name']} ({display_date(t['planned_end'])})": t["id"] for t in task_rows if str(t["project_id"]) == str(pmap[project])}}
-                predecessor_label = st.selectbox("Navázat na", predecessor_options,key="new-task-parent")
+                predecessor_label = st.selectbox("Navázat na", predecessor_options,key=f"new-task-parent-{new_task_generation}")
                 predecessor = predecessor_options[predecessor_label]
-                offset=st.number_input("Odstup",0,value=3,key="new-task-offset")
+                offset=st.number_input("Odstup",0,value=3,key=f"new-task-offset-{new_task_generation}")
                 if st.form_submit_button("Vytvořit úlohu"):
                     try:
                         oversized = [image_file.name for image_file in task_images or [] if image_file.size > 10 * 1024 * 1024]
@@ -518,7 +516,7 @@ elif page == "Projekty":
                         if predecessor: start=dependency_start(next(t for t in tasks if t.id==predecessor),Dependency(predecessor,"new",int(offset)),wp)
                         start=next_working_day(start,wp)
                         if not name.strip(): raise ValueError("Název úlohy je povinný.")
-                        created=create_task(db,{"project_id":pmap[project],"name":name.strip(),"description":serialize_task_description(description,STYLE_OPTIONS[description_style_label],SIZE_OPTIONS[description_size_label]) or None,"workplace_id":wp.id,"duration_workdays":int(duration),"zt_count":0,"sample_scope":"SELECTED","requested_end":requested_end.isoformat() if requested_end else None,"planned_start":start.isoformat(),"planned_end":calculate_task_end(start,int(duration),wp).isoformat(),"created_by":session.user.id,"updated_by":session.user.id})
+                        created=create_task(db,{"project_id":pmap[project],"name":name.strip(),"description":serialize_task_description(description) or None,"workplace_id":wp.id,"duration_workdays":int(duration),"zt_count":0,"sample_scope":"SELECTED","requested_end":requested_end.isoformat() if requested_end else None,"planned_start":start.isoformat(),"planned_end":calculate_task_end(start,int(duration),wp).isoformat(),"created_by":session.user.id,"updated_by":session.user.id})
                         for image_file in task_images or []:
                             upload_task_attachment(db, str(created["id"]), image_file)
                         set_task_samples(db, str(created["id"]), "ALL" if new_scope_label.startswith("Všechny") else "SELECTED", [new_sample_choices[label] for label in new_selected_labels])

@@ -1,4 +1,5 @@
 streamlit>=1.38
+streamlit-quill>=0.0.3
 supabase>=2.7
 python-dotenv>=1.0
 pytest>=8.0

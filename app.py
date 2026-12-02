@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+from html import escape
 import csv
 from io import StringIO
 import logging
@@ -14,6 +15,7 @@ from services.projects import current_project_end, project_deadline_delay
 from services.plist_pdf import build_plist_pdf
 from services.samples import parse_sample_csv, validate_children
 from services.views import group_by_project, group_by_workplace, interval_bounds, visible_tasks
+from services.task_descriptions import SIZE_OPTIONS, STYLE_OPTIONS, parse_task_description, serialize_task_description
 
 st.set_page_config(page_title="Project Planner", layout="wide")
 logger = logging.getLogger(__name__)
@@ -72,6 +74,15 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
     active_samples = list_project_samples(db, str(row["project_id"]), status="active")
     sample_choices = {f"{sample['code']} — {sample.get('description') or sample.get('type') or ''}": sample["id"] for sample in active_samples}
     selected_ids = set(list_task_sample_ids(db, str(row["id"]))) if row.get("sample_scope", "SELECTED") == "SELECTED" else set()
+    parent_options = {"Bez parenta": None}
+    for candidate in task_rows:
+        if str(candidate["project_id"]) == str(row["project_id"]) and str(candidate["id"]) != str(row["id"]):
+            parent_options[f"{candidate['name']} · konec {display_date(candidate['planned_end'])}"] = candidate["id"]
+    current_parent = next((dep["predecessor_task_id"] for dep in dependency_rows if str(dep["successor_task_id"]) == str(row["id"])), None)
+    current_offset = next((int(dep["offset_workdays"]) for dep in dependency_rows if str(dep["successor_task_id"]) == str(row["id"])), 3)
+    parent_labels = list(parent_options)
+    current_parent_label = next((label for label, value in parent_options.items() if str(value) == str(current_parent)), parent_labels[0])
+    description_format = parse_task_description(row.get("description"))
     # These controls intentionally live outside the form.  A form only reruns on
     # submit, which would otherwise leave the multiselect disabled after changing
     # scope until the user saved the whole task.
@@ -90,10 +101,14 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
         project_label = left.selectbox("Projekt *", list(project_options), index=list(project_options).index(current_project))
         workplace_label = left.selectbox("Pracoviště *", list(workplace_options), index=list(workplace_options).index(current_workplace))
         duration = left.number_input("Délka (pracovní dny) *", min_value=1, value=int(row["duration_workdays"]))
+        parent_label = left.selectbox("Parent úkol", parent_labels, index=parent_labels.index(current_parent_label), help="Výběr je omezený na úkoly stejného projektu.")
+        parent_id = parent_options[parent_label]
         planned_start = right.date_input("Plánovaný začátek *", date.fromisoformat(row["planned_start"]), format="DD.MM.YYYY")
         requested_enabled = right.checkbox("Zadat požadovaný termín dokončení", value=bool(row.get("requested_end")))
         requested_end = right.date_input("Požadovaný termín dokončení", date.fromisoformat(row["requested_end"]) if row.get("requested_end") else date.fromisoformat(row["planned_end"]), disabled=not requested_enabled, format="DD.MM.YYYY")
-        description = st.text_area("Popis úkolu", row.get("description") or "")
+        description = st.text_area("Popis úkolu", description_format["text"], height=150)
+        description_style_label = st.selectbox("Styl popisu", list(STYLE_OPTIONS), index=list(STYLE_OPTIONS.values()).index(description_format["style"]))
+        description_size_label = st.selectbox("Velikost písma popisu", list(SIZE_OPTIONS), index=list(SIZE_OPTIONS.values()).index(description_format["size"]))
         new_images = st.file_uploader("Obrázky k úkolu (JPG/PNG, max. 10 MB na obrázek)", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key=f"task-images-{key_prefix}-{row['id']}")
         remove_images = st.multiselect("Odebrat obrázky", list(attachment_labels), key=f"remove-task-images-{key_prefix}-{row['id']}")
         submitted = st.form_submit_button("Uložit úkol a aktualizovat plán", type="primary")
@@ -102,12 +117,20 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
     if not name.strip():
         st.error("Název úkolu je povinný.")
         return
+    target_project_id = str(project_options[project_label])
+    parent_project_id = next((str(candidate["project_id"]) for candidate in task_rows if str(candidate["id"]) == str(parent_id)), None)
+    if parent_id and parent_project_id != target_project_id:
+        st.error("Parent úkol musí být ve stejném projektu jako upravovaný úkol. Zrušte parenta nebo vyberte původní projekt.")
+        return
     oversized = [image_file.name for image_file in new_images or [] if image_file.size > 10 * 1024 * 1024]
     if oversized:
         st.error("Obrázek překračuje limit 10 MB: " + ", ".join(oversized))
         return
     try:
-        proposal = revise_task(tasks, dependencies, workplaces, row["id"], int(duration), workplace_options[workplace_label], planned_start)
+        revised_dependencies = [dep for dep in dependencies if dep.successor_task_id != row["id"]]
+        if parent_id:
+            revised_dependencies.append(Dependency(parent_id, row["id"], current_offset))
+        proposal = revise_task(tasks, revised_dependencies, workplaces, row["id"], int(duration), workplace_options[workplace_label], planned_start)
         original = {item.id: item for item in tasks}
         changed = [item for item in proposal if item != original[item.id]]
         root = next(item for item in proposal if item.id == row["id"])
@@ -115,10 +138,16 @@ def render_task_editor(row: dict, *, key_prefix: str) -> None:
         for item in changed or [root]:
             values = {"id": str(item.id), "planned_start": item.planned_start.isoformat(), "planned_end": item.planned_end.isoformat()}
             if item.id == row["id"]:
-                values.update({"duration_workdays": item.duration_workdays, "workplace_id": str(item.workplace_id), "project_id": str(project_options[project_label]), "name": name.strip(), "description": description.strip(), "requested_end": requested_end.isoformat() if requested_enabled else ""})
+                values.update({"duration_workdays": item.duration_workdays, "workplace_id": str(item.workplace_id), "project_id": str(project_options[project_label]), "name": name.strip(), "description": serialize_task_description(description, STYLE_OPTIONS[description_style_label], SIZE_OPTIONS[description_size_label]), "requested_end": requested_end.isoformat() if requested_enabled else ""})
             payload.append(values)
         expected = {str(item["id"]): item["updated_at"] for item in task_rows if str(item["id"]) in {entry["id"] for entry in payload}}
         update_schedule_atomically(db, payload, expected)
+        old_parent_ids = [dep["id"] for dep in dependency_rows if str(dep["successor_task_id"]) == str(row["id"])]
+        if parent_id != current_parent:
+            for dependency_id in old_parent_ids:
+                db.table("task_dependencies").delete().eq("id", dependency_id).execute()
+            if parent_id:
+                create_dependency(db, {"predecessor_task_id": parent_id, "successor_task_id": row["id"], "offset_workdays": 3, "created_by": session.user.id})
         # Association RPC validates project isolation and replaces the selection atomically.
         set_task_samples(db, str(row["id"]), selected_scope, [sample_choices[label] for label in selected_labels])
         for image_file in new_images or []:
@@ -146,6 +175,17 @@ def open_samples_for_project(project_id: str) -> None:
 
 def shift_dashboard_week(days: int) -> None:
     st.session_state["dashboard_week"] = st.session_state.get("dashboard_week", today) + timedelta(days=days)
+
+
+def reset_new_task_form() -> None:
+    """Clear new-task inputs on the rerun after a successful save."""
+    if not st.session_state.pop("new-task-reset-after-save", False):
+        return
+    for key in ("new-task-name", "new-task-description", "new-task-style", "new-task-size", "new-task-workplace",
+                "new-task-duration", "new-task-images", "new-task-start", "new-task-requested-end",
+                "new-task-parent", "new-task-offset", "new-task-selected-samples"):
+        st.session_state.pop(key, None)
+    st.session_state["new-task-scope"] = "Všechny aktivní vzorky projektu"
 
 
 def render_samples_module() -> None:
@@ -451,6 +491,7 @@ elif page == "Projekty":
                     except Exception as error: fail(error)
         with st.expander("+ Nová úloha"):
             pmap={f"{p['project_number']} – {p['name']}":p["id"] for p in projects}; wmap={w.name:w.id for w in workplaces.values()}
+            reset_new_task_form()
             # Kept outside the form so changing project/scope reruns immediately
             # and enables/disables the concrete-sample picker correctly.
             project = st.selectbox("Projekt", pmap, key="new-task-project")
@@ -460,13 +501,15 @@ elif page == "Projekty":
             new_selected_labels = st.multiselect("Vybrané vzorky", list(new_sample_choices), disabled=new_scope_label.startswith("Všechny"), key="new-task-selected-samples")
             st.caption(f"ZT (odvozeno): {len(new_project_samples) if new_scope_label.startswith('Všechny') else len(new_selected_labels)}")
             with st.form("new-task"):
-                name=st.text_input("Název úlohy"); description=st.text_area("Popis úkolu"); work=st.selectbox("Pracoviště",wmap); duration=st.number_input("Délka (pracovní dny)",1,value=1)
+                name=st.text_input("Název úlohy", key="new-task-name"); description=st.text_area("Popis úkolu", height=150, key="new-task-description")
+                description_style_label=st.selectbox("Styl popisu",list(STYLE_OPTIONS),key="new-task-style"); description_size_label=st.selectbox("Velikost písma popisu",list(SIZE_OPTIONS),index=1,key="new-task-size")
+                work=st.selectbox("Pracoviště",wmap,key="new-task-workplace"); duration=st.number_input("Délka (pracovní dny)",1,value=1,key="new-task-duration")
                 task_images=st.file_uploader("Obrázky k úkolu (JPG/PNG, max. 10 MB na obrázek)", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key="new-task-images")
-                start=st.date_input("Začátek",today, format="DD.MM.YYYY"); requested_end=st.date_input("Požadovaný termín dokončení", value=None, format="DD.MM.YYYY")
-                predecessor_options = {"Bez závislosti": None, **{f"{t['projects']['project_number']} · {t['name']} ({display_date(t['planned_end'])})": t["id"] for t in task_rows}}
-                predecessor_label = st.selectbox("Navázat na", predecessor_options)
+                start=st.date_input("Začátek",today, format="DD.MM.YYYY",key="new-task-start"); requested_end=st.date_input("Požadovaný termín dokončení", value=None,key="new-task-requested-end")
+                predecessor_options = {"Bez závislosti": None, **{f"{t['name']} ({display_date(t['planned_end'])})": t["id"] for t in task_rows if str(t["project_id"]) == str(pmap[project])}}
+                predecessor_label = st.selectbox("Navázat na", predecessor_options,key="new-task-parent")
                 predecessor = predecessor_options[predecessor_label]
-                offset=st.number_input("Odstup",0,value=3)
+                offset=st.number_input("Odstup",0,value=3,key="new-task-offset")
                 if st.form_submit_button("Vytvořit úlohu"):
                     try:
                         oversized = [image_file.name for image_file in task_images or [] if image_file.size > 10 * 1024 * 1024]
@@ -475,11 +518,12 @@ elif page == "Projekty":
                         if predecessor: start=dependency_start(next(t for t in tasks if t.id==predecessor),Dependency(predecessor,"new",int(offset)),wp)
                         start=next_working_day(start,wp)
                         if not name.strip(): raise ValueError("Název úlohy je povinný.")
-                        created=create_task(db,{"project_id":pmap[project],"name":name.strip(),"description":description.strip() or None,"workplace_id":wp.id,"duration_workdays":int(duration),"zt_count":0,"sample_scope":"SELECTED","requested_end":requested_end.isoformat() if requested_end else None,"planned_start":start.isoformat(),"planned_end":calculate_task_end(start,int(duration),wp).isoformat(),"created_by":session.user.id,"updated_by":session.user.id})
+                        created=create_task(db,{"project_id":pmap[project],"name":name.strip(),"description":serialize_task_description(description,STYLE_OPTIONS[description_style_label],SIZE_OPTIONS[description_size_label]) or None,"workplace_id":wp.id,"duration_workdays":int(duration),"zt_count":0,"sample_scope":"SELECTED","requested_end":requested_end.isoformat() if requested_end else None,"planned_start":start.isoformat(),"planned_end":calculate_task_end(start,int(duration),wp).isoformat(),"created_by":session.user.id,"updated_by":session.user.id})
                         for image_file in task_images or []:
                             upload_task_attachment(db, str(created["id"]), image_file)
                         set_task_samples(db, str(created["id"]), "ALL" if new_scope_label.startswith("Všechny") else "SELECTED", [new_sample_choices[label] for label in new_selected_labels])
                         if predecessor: create_dependency(db,{"predecessor_task_id":predecessor,"successor_task_id":created["id"],"offset_workdays":int(offset),"created_by":session.user.id})
+                        st.session_state["new-task-reset-after-save"] = True
                         st.rerun()
                     except Exception as error: fail(error)
     project_search, project_status, project_sort = st.columns([2, 1, 1])
@@ -504,7 +548,7 @@ elif page == "Projekty":
         selected = next(p for p in visible_projects if p["project_number"] == selected_number)
         project_tasks = [t for t in tasks if t.project_id == selected["id"] and t.status != "cancelled"]
         st.subheader(f"{selected['project_number']} – {selected['name']}")
-        if selected.get("description"): st.caption(selected["description"])
+        if selected.get("description"): st.caption(parse_task_description(selected["description"])["text"])
         current_end = current_project_end(project_tasks)
         x, y, z = st.columns(3); x.metric("Plánovaný termín", display_date(selected.get("planned_end"))); y.metric("Aktuální konec", display_date(current_end))
         if current_end and selected.get("planned_end"):
@@ -519,7 +563,7 @@ elif page == "Projekty":
         with overview_tab:
             overview_tab.caption("Termín, aktuální očekávaný konec, riziko a vzorky jsou shrnuty nad kartami.")
         project_rows = visible_tasks([row for row in task_rows if row["project_id"] == selected["id"]], dependencies=dependency_rows)
-        task_tab.dataframe([{"Úloha":row["name"],"Popis":row.get("description") or "—","Pracoviště":(row.get("workplaces") or {}).get("name") or "—","Start":display_date(row["planned_start"]),"Konec":display_date(row["planned_end"]),"Požadovaný termín":display_date(row.get("requested_end")) if row.get("requested_end") else "—","ZT":row["zt_count"],"Stav":row["status"]} for row in project_rows],hide_index=True,use_container_width=True)
+        task_tab.dataframe([{"Úloha":row["name"],"Popis":parse_task_description(row.get("description"))["text"] or "—","Pracoviště":(row.get("workplaces") or {}).get("name") or "—","Start":display_date(row["planned_start"]),"Konec":display_date(row["planned_end"]),"Požadovaný termín":display_date(row.get("requested_end")) if row.get("requested_end") else "—","ZT":row["zt_count"],"Stav":row["status"]} for row in project_rows],hide_index=True,use_container_width=True)
         if role == "admin":
             task_tab.subheader("Upravit existující úkol")
             if project_rows:
@@ -529,7 +573,24 @@ elif page == "Projekty":
                     render_task_editor(editable, key_prefix="project")
             else:
                 task_tab.info("Projekt zatím nemá žádné úkoly k úpravě.")
-        hmg_tab.dataframe([{"Úkol": row["name"], "Start": display_date(row["planned_start"]), "Konec": display_date(row["planned_end"]), "Stav": row["status"]} for row in project_rows], hide_index=True, use_container_width=True)
+        with hmg_tab:
+            hmg_tab.caption("Časová osa úkolů projektu")
+            dated_rows = [r for r in project_rows if r.get("planned_start") and r.get("planned_end")]
+            if dated_rows:
+                min_day = min(date.fromisoformat(r["planned_start"]) for r in dated_rows)
+                max_day = max(date.fromisoformat(r["planned_end"]) for r in dated_rows)
+                span = max((max_day - min_day).days + 1, 1)
+                hmg_tab.markdown(f"<div style='display:flex;justify-content:space-between;color:#64748b;font-size:.8rem;margin:0 0 .4rem 14rem'><span>{display_date(min_day)}</span><span>{display_date(max_day)}</span></div>", unsafe_allow_html=True)
+                for timeline_row in dated_rows:
+                    start_day = date.fromisoformat(timeline_row["planned_start"]); end_day = date.fromisoformat(timeline_row["planned_end"])
+                    left_pct = (start_day - min_day).days / span * 100
+                    width_pct = max((end_day - start_day).days + 1, 1) / span * 100
+                    color = "#16a34a" if timeline_row["status"] == "completed" else "#f59e0b" if timeline_row["status"] == "in_progress" else "#2563eb"
+                    safe_name = escape(str(timeline_row["name"]))
+                    hmg_tab.markdown(f"<div style='display:grid;grid-template-columns:14rem 1fr;gap:.75rem;align-items:center;margin:.45rem 0'><div style='font-size:.9rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='{safe_name}'><b>{safe_name}</b><br><span style='color:#64748b'>{display_date(start_day)} – {display_date(end_day)}</span></div><div style='height:1.35rem;background:#f1f5f9;border-radius:8px;position:relative;overflow:hidden'><div title='{escape(str(timeline_row['status']))}' style='position:absolute;left:{left_pct:.2f}%;width:{width_pct:.2f}%;height:100%;background:{color};border-radius:8px'></div></div></div>", unsafe_allow_html=True)
+                hmg_tab.caption("Plánováno · modrá   |   Probíhá · oranžová   |   Dokončeno · zelená")
+            else:
+                hmg_tab.info("Projekt zatím nemá naplánované úkoly.")
         project_task_ids = {str(row["id"]) for row in project_rows}
         project_dependencies = [dependency for dependency in dependency_rows if str(dependency["predecessor_task_id"]) in project_task_ids or str(dependency["successor_task_id"]) in project_task_ids]
         dependency_tab.dataframe(project_dependencies or [{"Informace": "Projekt nemá evidované závislosti."}], hide_index=True, use_container_width=True)

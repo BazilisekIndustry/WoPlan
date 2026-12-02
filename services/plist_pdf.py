@@ -8,6 +8,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from services.views import relevant_date, visible_tasks
+from services.task_descriptions import parse_task_description
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -141,12 +142,20 @@ def build_plist_pdf(project: dict, tasks: list[dict], created_on: date | None = 
         task_sample_codes = task_sample_codes or {}
         rows = [[Paragraph(header, small_bold) for header in ("#", "Úkol a popis", "Vzorky", "Pracoviště", "Požadovaný termín", "ZT")]]
         for index, task in enumerate(items, start=1):
-            description = escape(task.get("description") or "Bez popisu")
+            description_data = parse_task_description(task.get("description"))
+            description_lines = description_data["text"].splitlines() or ["Bez popisu"]
+            description_style = ParagraphStyle(f"TaskDescription{index}", parent=small, fontName=regular, fontSize=description_data["size"], leading=description_data["size"] + 2)
+            description_flowables = []
+            for line_number, line in enumerate(description_lines, start=1):
+                line_markup = escape(line) or "&nbsp;"
+                bullet = "•" if description_data["style"] == "bullet" else f"{line_number}." if description_data["style"] == "numbered" else None
+                description_flowables.append(Paragraph(line_markup, description_style, bulletText=bullet))
             codes = ", ".join(task_sample_codes.get(str(task["id"]), [])) or "—"
             task_files = task_attachments.get(str(task["id"]), [])
             appendix_label = f"Příloha č. {sum(bool(task_attachments.get(str(previous['id']), [])) for previous in items[:index])}" if task_files else "—"
             appendix_text = f"Přílohy - A - {appendix_label}" if task_files else "Přílohy - N -"
-            rows.append([Paragraph(str(index), small), Paragraph(f"<b>{escape(task['name'])}</b><br/>{description}<br/><b>{appendix_text}</b>", small), Paragraph(escape(codes), small), Paragraph(escape((task.get("workplaces") or {}).get("name") or "Nepřiřazeno"), small), Paragraph(_fmt(task.get("requested_end")), small), Paragraph(str(task.get("zt_count", 0)), small)])
+            task_description_cell = [Paragraph(f"<b>{escape(task['name'])}</b>", small), *description_flowables, Paragraph(f"<b>{appendix_text}</b>", small)]
+            rows.append([Paragraph(str(index), small), task_description_cell, Paragraph(escape(codes), small), Paragraph(escape((task.get("workplaces") or {}).get("name") or "Nepřiřazeno"), small), Paragraph(_fmt(task.get("requested_end")), small), Paragraph(str(task.get("zt_count", 0)), small)])
         table = Table(rows, colWidths=[9 * mm, 74.625 * mm, 74.625 * mm, 37 * mm, 27.75 * mm, 10 * mm], repeatRows=1)
         table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#60A2D4")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("GRID", (0, 0), (-1, -1), .25, colors.HexColor("#BBCBD3")), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F8F9")]), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
         story.append(table)

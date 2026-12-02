@@ -542,8 +542,9 @@ elif page == "Projekty":
         project_list_rows.append({"Projekt": project["project_number"], "Název": project["name"], "Stav": project["status"], "Plánovaný konec": display_date(project.get("planned_end")), "Očekávaný konec": display_date(expected_end), "Postup": progress, "Riziko": "⚠️ zpoždění" if is_late else "—"})
     st.dataframe(project_list_rows, hide_index=True, use_container_width=True)
     if visible_projects:
-        selected_number = st.selectbox("Otevřít projekt", [p["project_number"] for p in visible_projects])
-        selected = next(p for p in visible_projects if p["project_number"] == selected_number)
+        project_labels = {f"{p['project_number']} – {p['name']}": p["id"] for p in visible_projects}
+        selected_label = st.selectbox("Otevřít projekt", list(project_labels))
+        selected = next(p for p in visible_projects if p["id"] == project_labels[selected_label])
         project_tasks = [t for t in tasks if t.project_id == selected["id"] and t.status != "cancelled"]
         st.subheader(f"{selected['project_number']} – {selected['name']}")
         if selected.get("description"): st.caption(parse_task_description(selected["description"])["text"])
